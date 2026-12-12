@@ -9,3 +9,21 @@ main{max-width:1580px;margin:auto;padding:0 40px}.topbar{background:#0d0e19ed;ba
 .work-column,.work-column>.panel{min-width:0}.panel-heading{flex-wrap:wrap}.operation-details>summary{list-style:none;cursor:pointer;position:relative;padding-right:19px}.operation-details>summary::-webkit-details-marker{display:none}.operation-details>summary::after{content:'+';position:absolute;right:0;top:2px;color:#b9a9e2;font-size:19px}.operation-details[open]>summary::after{content:'−'}.operation-details:not([open]) .panel-heading{margin-bottom:0}.operation-details .panel-heading .badge{font-size:8px}.operation-details[open]>summary{margin-bottom:14px}.operation-details>summary:focus-visible{outline:2px solid var(--blue);outline-offset:5px;border-radius:5px}
 @media(max-width:800px){.studio-grid{grid-template-columns:minmax(0,1fr)}.field-label{flex-wrap:wrap}select{min-width:0}.preview-caption{flex-wrap:wrap;gap:5px}.preview-top>span:first-child{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.panel-heading{gap:9px}.panel-heading .badge{margin-left:0}.source-tabs button{min-width:0}.scene-footer a{white-space:normal}}
 @media(prefers-reduced-motion:reduce){.primary:not(:disabled):hover{transform:none}}
+
+/* Frame inspection */
+dialog.frame-dialog {width:min(1180px,94vw);max-width:94vw;padding:clamp(12px,2vw,24px)}
+.frame-dialog header,.frame-dialog footer,.review-images {display:flex;align-items:center;gap:10px}
+.frame-dialog header {justify-content:space-between}
+.frame-dialog footer {flex-wrap:wrap;padding:12px 0 0;justify-content:flex-start}
+.frame-dialog footer a {margin-left:auto}
+.review-images {margin:16px 0;align-items:stretch}
+.review-images figure {margin:0;min-width:0;flex:1}
+.review-images img {width:100%;height:56vh;background:#080911}
+.review-images figcaption {color:var(--muted);font-size:13px;padding-top:8px}
+.review-images figure:first-child figcaption {color:#a5c9ff}
+@media(max-width:700px) {
+    .review-images {flex-direction:column}
+    .review-images figure:first-child:not([hidden]) img,
+    .review-images figure:first-child:not([hidden]) + figure img {height:24vh}
+    .frame-dialog footer a {margin:0;width:100%;justify-content:center}
+}

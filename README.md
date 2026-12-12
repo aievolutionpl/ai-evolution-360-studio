@@ -18,6 +18,7 @@ Studio otrzymało spokojniejszy interfejs premium, większy podgląd, czytelny p
 1. Dodaj film lub zdjęcia 360°, albo otwórz wcześniejszy projekt.
 2. Kliknij **Analizuj materiał**. Lokalny FFmpeg przygotuje do 72 próbek, a Studio wybierze do 24 różnych ujęć, preferując ostrość i pokrycie kolejnych fragmentów materiału.
 3. Obejrzyj klatki, powiększ je i sprawdź ostrzeżenia. Podobieństwo obrazu i ostrość są wskazówkami; nie dowodzą dobrej geometrii ani ruchu kamery.
+   W podglądzie użyj strzałek ← i →. Kliknij **Porównaj**, aby przypiąć bieżący kadr i przeglądać pozostałe. **Pobierz JPG** zapisuje wskazaną numerem próbkę z analizy. Esc zamyka podgląd.
 4. Opcjonalnie włącz **AI · rozpoznawanie obiektów**, sprawdź listę i zapisz zaznaczone referencje w bibliotece projektu.
 5. Pobierz `scene.json` oraz dotychczasowe formaty eksportu.
 

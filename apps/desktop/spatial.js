@@ -1,3 +1,4 @@
+import { initFrameReview } from './frame-review.js';
 import { initAssetLibrary } from './asset-library.js';
 const escape = value => String(value ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const liveStatuses = ['queued', 'preparing', 'selecting', 'analysing', 'cancelling'];
@@ -42,6 +43,7 @@ export function initSpatial({ api, getState, toast }) {
         } catch { /* Connection is reported by the main health panel. */ }
     }
     function frameUrl(frame) { return `/api/projects/${projectId}/analysis-frame?run=${encodeURIComponent(data.frames.runId)}&file=${encodeURIComponent(frame.id + '.jpg')}`; }
+    const setFrames = initFrameReview($('selected-frames'), frameUrl);
     function render() {
         const { selected, health } = getState(), job = data?.job, busy = liveStatuses.includes(job?.status);
         for (const [id, status] of [['cleanup-panel', selected?.cleanup?.status], ['blender-panel', selected?.meshExport?.status], ['environment-panel', selected?.environmentExport?.status]]) {
@@ -65,6 +67,7 @@ export function initSpatial({ api, getState, toast }) {
         $('analysis-result').hidden = !result || !frames;
         const reportKey = result ? `${result.runId}:${selected.attempt}` : '';
         if (result && frames && resultKey !== reportKey) {
+            setFrames(frames.frames);
             resultKey = reportKey;
             const s = frames.summary;
             $('analysis-metrics').innerHTML = `<div><strong>${s.selected}</strong><span>wybranych ujęć</span></div><div><strong>${s.sampled}</strong><span>ocenionych próbek</span></div><div><strong>${s.similar}</strong><span>podobnych widoków</span></div><div><strong>${result.provider === 'local' ? '—' : result.objects.length}</strong><span>${result.provider === 'local' ? 'AI opcjonalnie' : 'obiektów AI'}</span></div>`;
@@ -86,17 +89,18 @@ export function initSpatial({ api, getState, toast }) {
         loading = true; const id = projectId;
         try { const response = await api(`/api/projects/${id}/spatial`); if (id === projectId) { data = response; render(); } }
         catch (e) { if (id === projectId) { $('analysis-error').hidden = false; $('analysis-error').textContent = e.message; } }
-        finally { loading = false; }
+        finally { loading = false; if (id !== projectId) refresh(); }
     }
     window.addEventListener('studio-project-change', () => {
         const id = getState().selected?.id || null;
-        if (projectId !== id) { projectId = id; data = null; resultKey = ''; refresh(); }
+        if (projectId !== id) { setFrames([]); projectId = id; data = null; resultKey = ''; refresh(); }
         render(); providers();
     });
     $('vision-provider').onchange = providerNote;
     $('analyse-scene').onclick = async () => {
+        const id = projectId;
         $('analyse-scene').disabled = true;
-        try { const job = await api(`/api/projects/${projectId}/analyse`, { provider: $('vision-provider').value }); data = { ...data, job }; render(); await refresh(); }
+        try { const job = await api(`/api/projects/${projectId}/analyse`, { provider: $('vision-provider').value }); if (id !== projectId) return; data = { ...data, job }; render(); await refresh(); }
         catch (e) { toast(e.message); render(); }
     };
     $('analysis-cancel').onclick = async () => { try { await api(`/api/projects/${projectId}/analysis-cancel`, {}); await refresh(); } catch (e) { toast(e.message); } };
@@ -107,10 +111,6 @@ export function initSpatial({ api, getState, toast }) {
         catch (e) { toast(e.message); }
         finally { $('save-references').disabled = !$('detected-objects').querySelector('input:checked'); }
     };
-    const dialog = document.createElement('dialog'); dialog.className = 'frame-dialog';
-    dialog.innerHTML = '<form method="dialog"><button class="secondary" aria-label="Zamknij podgląd">Zamknij ✕</button></form><img alt="Powiększona wybrana klatka"><p></p>'; document.body.append(dialog);
-    $('selected-frames').onclick = e => { const button = e.target.closest('[data-frame]'); if (!button) return; const frame = data.frames.frames.find(f => f.id === button.dataset.frame); dialog.querySelector('img').src = frameUrl(frame); dialog.querySelector('p').textContent = `Ujęcie ${frame.index + 1} · ostrość ${Math.round(frame.sharpness)} · próbka materiału źródłowego`; dialog.showModal(); };
-    dialog.onclick = e => { if (e.target === dialog) dialog.close(); };
     const timer = setInterval(refresh, 2200);
     window.addEventListener('pagehide', () => { disposed = true; clearInterval(timer); });
     providers(); render();
