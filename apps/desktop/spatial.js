@@ -24,6 +24,7 @@ export function initSpatial({ api, getState, toast }) {
     <div class="section-label"><h3>Wybrane ujęcia</h3><span id="frames-count"></span></div><div id="selected-frames" class="frame-grid"></div>
     <div class="section-label"><h3>Obiekty w scenie</h3><span id="objects-count"></span></div><p id="objects-note" class="footnote"></p><div id="detected-objects" class="object-list"></div><button id="save-references" class="secondary full" hidden>Zapisz zaznaczone referencje w bibliotece ↓</button></div>
     <div id="asset-section" hidden><div class="section-label"><h3>Biblioteka assetów</h3><span id="asset-count"></span></div><p class="footnote">Zapisane referencje są punktem startowym do modeli 3D. Nie są jeszcze izolowanymi obiektami ani gotowymi GLB.</p><div id="asset-list" class="asset-list"></div></div>
+    <div id="scene-composer" class="scene-composer" hidden><div class="section-label"><h3>Kompozytor sceny 3D</h3><span id="composer-count"></span></div><p class="footnote">Umieszczaj obiekty z biblioteki w przestrzeni 3D i edytuj ich położenie XYZ oraz skalę w <code>scene.json</code>.</p><div class="composer-add"><select id="composer-asset"></select><button id="composer-place" class="secondary">Umieść w 3D +</button></div><div id="composer-list" class="composer-list"></div></div>
     <div class="scene-footer"><div><strong>Manifest sceny</strong><span id="scene-info"></span></div><a id="download-scene" class="secondary" download>Pobierz scene.json ↓</a></div></div>`;
     document.querySelector('.preview-column').append(panel);
     const $ = id => document.getElementById(id);
@@ -83,7 +84,98 @@ export function initSpatial({ api, getState, toast }) {
             $('save-references').disabled = true;
         }
         library.render();
+        renderComposer();
     }
+    let composerKey = '';
+    function pushViewerObjects() {
+        const objects = data?.scene?.objects || [];
+        const assets = data?.assets || [];
+        const resolveUrl = obj => {
+            const a = assets.find(x => x.id === obj.assetId);
+            return a?.files?.model ? `/api/projects/${projectId}/assets/${a.id}/file?slot=model` : null;
+        };
+        window.dispatchEvent(new CustomEvent('studio-scene-objects', { detail: { objects, resolveUrl } }));
+    }
+    function renderComposer() {
+        const scene = data?.scene, assets = data?.assets || [];
+        const show = Boolean(projectId && scene);
+        $('scene-composer').hidden = !show;
+        if (!show) return;
+        const objects = scene.objects || [];
+        $('composer-count').textContent = `${objects.length} obiektów`;
+        $('composer-place').disabled = !assets.length;
+        const key = JSON.stringify([projectId, scene.revision, assets.map(a => a.id), objects]);
+        if (composerKey === key) return;
+        composerKey = key;
+        $('composer-asset').replaceChildren(...(assets.length ? assets.map(a => new Option(`${a.name} (${a.type === 'glb' ? 'GLB' : 'ref'})`, a.id)) : [new Option('Najpierw dodaj asset powyżej', '')]));
+        $('composer-list').innerHTML = objects.length ? objects.map((obj, idx) => {
+            const pos = obj.transform?.position || [0, 0, 0];
+            const rotDeg = Math.round(((obj.transform?.rotation?.[1] || 0) * 180) / Math.PI);
+            const scale = obj.transform?.scale?.[0] ?? 1;
+            return `<article class="composer-object" data-obj-index="${idx}">
+                <div class="composer-object-head"><strong>${escape(obj.name)}</strong><div><button class="text-button" data-obj-remove="${idx}">Usuń</button></div></div>
+                <div class="composer-transforms">
+                    <label>X (m)<input type="number" step="0.1" data-axis="x" value="${pos[0]}"></label>
+                    <label>Y (m)<input type="number" step="0.1" data-axis="y" value="${pos[1]}"></label>
+                    <label>Z (m)<input type="number" step="0.1" data-axis="z" value="${pos[2]}"></label>
+                    <label>Obrót Y°<input type="number" step="5" data-axis="ry" value="${rotDeg}"></label>
+                    <label>Skala<input type="number" step="0.1" min="0.05" max="20" data-axis="s" value="${scale}"></label>
+                </div>
+            </article>`;
+        }).join('') : '<p class="footnote">Brak obiektów w scenie 3D. Wybierz asset z biblioteki i kliknij „Umieść w 3D +”.</p>';
+        pushViewerObjects();
+    }
+    async function saveSceneObjects(nextObjects) {
+        if (!projectId || !data?.scene) return;
+        const nextScene = { ...data.scene, objects: nextObjects };
+        const saved = await api(`/api/projects/${projectId}/scene`, { scene: nextScene, revision: data.scene.revision });
+        data = { ...data, scene: saved };
+        composerKey = '';
+        render();
+    }
+    $('composer-place').onclick = async () => {
+        const assetId = $('composer-asset').value;
+        const asset = (data?.assets || []).find(a => a.id === assetId);
+        if (!asset) return;
+        const next = [...(data.scene.objects || []), {
+            id: `obj_${Date.now().toString(36)}`,
+            name: asset.name,
+            assetId: asset.id,
+            asset: asset.files?.model ? `assets/${asset.id}/${asset.files.model}` : '',
+            transform: { position: [0, 0.5, 0], rotation: [0, 0, 0], scale: [1, 1, 1] },
+            physics: 'static',
+            visible: true,
+            metadata: {}
+        }];
+        try { await saveSceneObjects(next); toast(`Dodano „${asset.name}” do przestrzeni 3D.`); }
+        catch (e) { toast(e.message); await refresh(); }
+    };
+    $('composer-list').onchange = async e => {
+        const card = e.target.closest('[data-obj-index]');
+        if (!card || !data?.scene) return;
+        const idx = Number(card.dataset.objIndex);
+        const objects = structuredClone(data.scene.objects || []);
+        const obj = objects[idx];
+        if (!obj) return;
+        const val = axis => Number(card.querySelector(`[data-axis="${axis}"]`).value) || 0;
+        const s = Math.max(0.05, Math.min(20, val('s') || 1));
+        obj.transform = {
+            position: [val('x'), val('y'), val('z')],
+            rotation: [0, (val('ry') * Math.PI) / 180, 0],
+            scale: [s, s, s]
+        };
+        try { await saveSceneObjects(objects); }
+        catch (err) { toast(err.message); await refresh(); }
+    };
+    $('composer-list').onclick = async e => {
+        const btn = e.target.closest('[data-obj-remove]');
+        if (!btn || !data?.scene) return;
+        const idx = Number(btn.dataset.objRemove);
+        const next = (data.scene.objects || []).filter((_, i) => i !== idx);
+        try { await saveSceneObjects(next); toast('Obiekt usunięty ze sceny 3D.'); }
+        catch (err) { toast(err.message); await refresh(); }
+    };
+    window.addEventListener('studio-viewer-ready', pushViewerObjects);
     async function refresh() {
         if (loading || disposed || !projectId) return;
         loading = true; const id = projectId;
@@ -93,7 +185,7 @@ export function initSpatial({ api, getState, toast }) {
     }
     window.addEventListener('studio-project-change', () => {
         const id = getState().selected?.id || null;
-        if (projectId !== id) { setFrames([]); projectId = id; data = null; resultKey = ''; refresh(); }
+        if (projectId !== id) { setFrames([]); projectId = id; data = null; resultKey = ''; composerKey = ''; refresh(); }
         render(); providers();
     });
     $('vision-provider').onchange = providerNote;

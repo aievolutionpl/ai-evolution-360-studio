@@ -1,5 +1,5 @@
 import http from 'node:http';
-import { createWriteStream, existsSync, mkdirSync, readFileSync, statSync, statfsSync, readdirSync, renameSync, writeFileSync, copyFileSync } from 'node:fs';
+import { createWriteStream, existsSync, mkdirSync, readFileSync, statSync, statfsSync, readdirSync, renameSync, writeFileSync, copyFileSync, rmSync } from 'node:fs';
 import { pipeline } from 'node:stream/promises';
 import { Transform } from 'node:stream';
 import { dirname, join, resolve, extname, basename } from 'node:path';
@@ -14,6 +14,7 @@ import { ProjectStore, validId } from './project-manager/index.mjs';
 import { run, stopChild, trainingProgress } from './spirula-runner/index.mjs';
 import { json, body, asset, safePath } from './api/http.mjs';
 import { createSpatialRoutes } from './api/spatial-routes.mjs';
+import { extractProjectSpatialCloud, buildDemoSpace } from './spatial-cloud.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 if (existsSync(join(root, '.env'))) process.loadEnvFile(join(root, '.env'));
@@ -21,7 +22,14 @@ const port = Number(process.env.STUDIO_PORT || 8765);
 const token = randomBytes(24).toString('hex');
 const store = new ProjectStore(join(resolve(process.env.STUDIO_WORKSPACE || join(root, 'workspace')), 'projects'));
 store.recover();
-const engine = ['toolchain/spirula-build-source/build_vulkan/spirula.exe','toolchain/spirula/spirula.exe'].map(p=>join(root,p)).find(existsSync);
+const engineCandidates = [
+    process.env.SPIRULA_PATH,
+    'toolchain/spirula-build-source/build_vulkan/spirula.exe',
+    'toolchain/spirula-build-source/build_vulkan/spirula',
+    'toolchain/spirula/spirula.exe',
+    'toolchain/spirula/spirula'
+].filter(Boolean).map(p => resolve(root, p));
+const engine = engineCandidates.find(existsSync);
 const presets = { fast: { frames:100, size:1280, iterations:3000, cap:150000, quality:'low' }, standard:{ frames:180,size:1600,iterations:10000,cap:400000,quality:'medium' }, max:{frames:400,size:2048,iterations:30000,cap:1000000,quality:'high'} };
 let active = null, uploadBusy = false;
 const health = { product:'AI Evolution 360 Studio', version:'0.6.0', ready:false, engine:'Sprawdzanie silnika…', gpu:'Sprawdzanie GPU…' };
@@ -38,9 +46,15 @@ async function probe(project) {
     const duration=Number(info.format.duration||v.duration);
     if(!Number.isFinite(duration)||duration<=0||!Number.isFinite(fps)||fps<=0)throw new Error('Nie można odczytać czasu lub klatek filmu.');
     const spherical=(v.side_data_list||[]).some(s=>/spherical/i.test(s.side_data_type));
-    project.metadata={width:v.width,height:v.height,fps,duration,streams:videos.length,codec:v.codec_name,bytes:statSync(project.sourcePath).size,frames:Math.round(duration*fps),telemetry:'Do sprawdzenia przez Spirula podczas rekonstrukcji',suggestedMode:extname(project.sourcePath)==='.insv'?'fisheye':spherical?'equirect':'perspective'};
+    const ext=extname(project.sourcePath).toLowerCase();
+    const isInsv=ext==='.insv';
+    project.metadata={width:v.width,height:v.height,fps,duration,streams:videos.length,codec:v.codec_name,bytes:statSync(project.sourcePath).size,frames:Math.round(duration*fps),telemetry:isInsv?'Wbudowana telemetria Insta360 (IMU + synchronizacja)':'Do sprawdzenia przez Spirula podczas rekonstrukcji',dualLens:isInsv||videos.length===2,suggestedMode:isInsv?'fisheye':spherical?'equirect':'perspective'};
     project.state='uploaded';store.save(project);
     try {await run('ffmpeg',['-v','error','-ss',String(Math.min(1,duration/2)),'-i',project.sourcePath,'-frames:v','1','-vf','scale=960:-2','-y',join(store.path(project.id),'source','poster.jpg')],{timeout:30000});}catch{}
+}
+function clampNum(val, min, max, fallback) {
+    const n = Number(val);
+    return Number.isFinite(n) ? Math.min(max, Math.max(min, Math.round(n))) : fallback;
 }
 async function processProject(project, options) {
     if(active||spatial.jobs.active)throw new Error('Inny projekt jest przetwarzany. Poczekaj lub anuluj go.');
@@ -48,7 +62,17 @@ async function processProject(project, options) {
     const photos=project.kind==='photos',rawPhotos=photos&&project.photos?.[0]?.projection==='fisheye';
     if(photos&&(!project.uploadComplete||project.photos?.length<3))throw new Error('Rekonstrukcja wymaga minimum 3 zdjęć INSP lub zszytych panoram z różnych pozycji. Zalecamy 12–30; mała liczba zdjęć nie gwarantuje poprawnej geometrii.');
     if(!project.metadata||!existsSync(project.sourcePath||''))throw new Error('Dodaj materiał ponownie.');
-    requireDiskSpace(project);options.preset??='max';const preset=Object.hasOwn(presets,options.preset)?presets[options.preset]:null;if(!preset)throw new Error('Nieprawidłowy preset.');
+    requireDiskSpace(project);options.preset??='max';const basePreset=Object.hasOwn(presets,options.preset)?presets[options.preset]:null;if(!basePreset)throw new Error('Nieprawidłowy preset.');
+    const preset={
+        ...basePreset,
+        frames:clampNum(options.frames, 40, 800, basePreset.frames),
+        size:clampNum(options.size, 720, 3840, basePreset.size),
+        iterations:clampNum(options.iterations, 1000, 60000, basePreset.iterations),
+        cap:clampNum(options.cap, 50000, 2500000, basePreset.cap),
+        frameStep:options.frameStep?clampNum(options.frameStep, 1, 30, 0):0,
+        nadirMask:Boolean(options.nadirMask),
+        loopClosure:options.loopClosure!==false
+    };
     const mode=photos?(rawPhotos?'fisheye':'equirect'):options.mode==='auto'?project.metadata.suggestedMode:options.mode;
     if(!['fisheye','equirect','perspective'].includes(mode))throw new Error('Wybierz typ nagrania.');
     if(mode==='fisheye'&&!photos&&project.metadata.streams!==2)throw new Error('Ten tryb wymaga dwóch strumieni w jednym INSV. Dla plików rozdzielonych wyeksportuj panoramę 360° 2:1 w Insta360 Studio i wybierz „Panorama 360°”.');
@@ -82,7 +106,7 @@ async function processProject(project, options) {
             }else{
                 await command(engine,['sam','video','--info',project.sourcePath]);
                 stage(1);
-                const skip=Math.max(1,Math.ceil(project.metadata.fps/(options.preset==='max'?3:2)),Math.ceil(project.metadata.frames/preset.frames));
+                const skip=preset.frameStep||Math.max(1,Math.ceil(project.metadata.fps/(options.preset==='max'?3:2)),Math.ceil(project.metadata.frames/preset.frames));
                 const scale=Math.min(1,preset.size/project.metadata.width);
                 await command(engine,['sam','extract',project.sourcePath,'-o',images,'--skip',String(skip),'--max-frames',String(preset.frames),'--scale',String(scale),'--sync','--adaptive']);
             }
@@ -90,16 +114,17 @@ async function processProject(project, options) {
             const groups=readdirSync(images,{withFileTypes:true}).filter(e=>e.isDirectory()).map(e=>e.name).sort();
             // Packed INSP lenses need a wide-angle initial focal; with sparse captures the engine cannot run its focal sweep. BA refines this approximate prior.
             const cameras=(groups.length?groups:['']).map(prefix=>({prefix,model:mode==='fisheye'?'thin-prism-fisheye':mode==='equirect'?'equirectangular':'opencv',...(rawPhotos?{focal:Math.min(preset.size,project.photos[0].height)*.29}:{})}));
-            const manifest={image_dir:images, camera_mode:groups.length?'folder':'single',cameras,captures:cameras.map(c=>({prefix:c.prefix,telemetry:project.sourcePath,fps:project.metadata.fps})),sequences:[{members:groups.length?groups:['.']}]};
+            const manifest={image_dir:images, camera_mode:groups.length?'folder':'single',cameras,captures:cameras.map(c=>({prefix:c.prefix,telemetry:project.sourcePath,fps:project.metadata.fps})),sequences:[{members:groups.length?groups:['.']}],options:{nadirMask:preset.nadirMask,loopClosure:preset.loopClosure}};
             if(photos){delete manifest.captures;delete manifest.sequences;}
             if(mode==='fisheye'){if(groups.length!==2)throw new Error('Nie uzyskano obu soczewek. Sprawdź log ekstrakcji.');manifest.rigs=[{name:'Insta360',kind:'dual-fisheye',members:groups}];}
             writeFileSync(join(dataset,'manifest.json'),JSON.stringify(manifest,null,2));
             stage(3);
-            await command(engine,['sfm','auto',images,'-o',recon,'--manifest',join(dataset,'manifest.json'),'--data-type',photos?'individual':'video','--quality',preset.quality,...(rawPhotos?['--max-features','16384']:[])]);
+            await command(engine,['sfm','auto',images,'-o',recon,'--manifest',join(dataset,'manifest.json'),'--data-type',photos?'individual':'video','--quality',preset.quality,...(rawPhotos||mode==='fisheye'?['--max-features','16384']:[])]);
             const sparse=join(recon,'sparse','0');
             const points=join(sparse,'points3D.bin');
             if(!existsSync(points)||statSync(points).size<=8)throw new Error('Nie udało się odtworzyć geometrii. Nagraj spokojny spacer ze zmianą pozycji i większą liczbą szczegółów.');
-            if(photos){project.sparsePoints=Number(readFileSync(points).readBigUInt64LE(0));if(project.sparsePoints<100)throw new Error('Za mało wiarygodnych punktów przestrzeni. Dodaj 12–30 zdjęć z mniejszymi odstępami i nieruchomą sceną.');}
+            project.sparsePoints=Number(readFileSync(points).readBigUInt64LE(0));
+            if(photos&&project.sparsePoints<100)throw new Error('Za mało wiarygodnych punktów przestrzeni. Dodaj 12–30 zdjęć z mniejszymi odstępami i nieruchomą sceną.');
             const registered=join(sparse,'images.bin');
             if(existsSync(registered)){const count=Number(readFileSync(registered).readBigUInt64LE(0));project.registeredCameras=count;if(count<3)throw new Error('Za mało odtworzonych pozycji kamery. Potrzeba ruchu z paralaksą i wyraźnych detali.');}
             if(photos&&project.registeredCameras!==project.photos.length*(rawPhotos?2:1))throw new Error(`Połączono tylko ${project.registeredCameras} z ${project.photos.length*(rawPhotos?2:1)} widoków obiektywów. Dodaj zdjęcia pośrednie ze wspólnymi detalami; nie wszystkie zdjęcia tworzą jedną przestrzeń.`);
@@ -222,6 +247,15 @@ const server=http.createServer(async(req,res)=>{
         const match=path.match(/^\/api\/projects\/([a-f0-9-]+)(?:\/([a-z0-9_-]+))?$/);
         if(match){const [,id,action]=match;if(!validId(id)||!existsSync(join(store.path(id),'project.json')))return json(res,{error:'Nie znaleziono projektu.'},404);const project=store.get(id);
             if(!action&&req.method==='GET')return json(res,publicProject(project));
+            if(!action&&req.method==='PATCH'){
+                const data=await body(req);const nextName=typeof data.name==='string'?data.name.trim().slice(0,140):'';
+                if(!nextName)return json(res,{error:'Podaj poprawną nazwę projektu.'},400);
+                project.name=nextName;store.save(project);return json(res,publicProject(project));
+            }
+            if(!action&&req.method==='DELETE'){
+                if(active?.id===id||spatial.jobs.active?.projectId===id)return json(res,{error:'Nie można usunąć projektu podczas przetwarzania.'},409);
+                rmSync(store.path(id),{recursive:true,force:true});return json(res,{ok:true,id});
+            }
             if(action==='photo'&&req.method==='POST'){
                 if(uploadBusy)throw new Error('Trwa przesyłanie innego pliku.');uploadBusy=true;
                 try{return json(res,publicProject(await receivePhoto(req,project,store,url.searchParams.get('name')||'')),201);}finally{uploadBusy=false;}
@@ -245,11 +279,16 @@ const server=http.createServer(async(req,res)=>{
             if(action==='cancelenvironment'&&req.method==='POST'){if(active?.id!==id||active.kind!=='environment')throw new Error('Eksport środowiska nie jest aktywny.');active.cancelled=true;project.environmentExport.status='cancelling';store.save(project);stopChild(active.child);return json(res,{ok:true});}
             if(['environment-glb','environment-project'].includes(action)&&req.method==='GET'){
                 if(!project.environmentOutput||project.environmentOutput.sourceWeb!==project.output?.web)throw new Error('Przygotuj środowisko dla aktualnego wariantu sceny.');
-                return asset(res,req,safePath(join(store.path(id),'environment'),project.environmentOutput.file+(action==='environment-glb'?'.glb':'.forma.json')),true);
+                return asset(res,req,safePath(join(store.path(id),'environment'),project.environmentOutput.file+(action==='environment-glb'?'.glb':'.forma.json')),!url.searchParams.has('inline'));
             }
             if(action==='mesh'&&req.method==='POST')return json(res,publicProject(await meshProject(project)),202);
             if(action==='cancelmesh'&&req.method==='POST'){if(active?.id!==id||active.kind!=='mesh')throw new Error('Eksport nie jest aktywny.');active.cancelled=true;project.meshExport.status='cancelling';store.save(project);stopChild(active.child);return json(res,{ok:true});}
-            if(action==='glb'&&project.meshOutput){if(project.meshOutput.sourceWeb!==project.output?.web)throw new Error('Wygeneruj GLB dla aktualnego wariantu sceny.');return asset(res,req,safePath(join(store.path(id),'mesh'),project.meshOutput.file),true);}
+            if(action==='glb'&&project.meshOutput){if(project.meshOutput.sourceWeb!==project.output?.web)throw new Error('Wygeneruj GLB dla aktualnego wariantu sceny.');return asset(res,req,safePath(join(store.path(id),'mesh'),project.meshOutput.file),!url.searchParams.has('inline'));}
+            if(action==='spatial-cloud'&&req.method==='GET'){
+                const cloud=extractProjectSpatialCloud(store.path(id),project.attempt);
+                if(!cloud)return json(res,{error:'Chmura 3D nie jest jeszcze dostępna dla tego projektu.'},404);
+                return json(res,cloud);
+            }
             if(action==='cleanup'&&req.method==='POST'){const data=await body(req);return json(res,publicProject(await cleanupProject(project,data.strength)),202);}
             if(action==='cancelcleanup'&&req.method==='POST'){if(active?.id!==id||active.kind!=='cleanup')throw new Error('Czyszczenie nie jest aktywne.');active.cancelled=true;project.cleanup.status='cancelling';store.save(project);stopChild(active.child);return json(res,{ok:true});}
             if(action==='variant'&&req.method==='POST'){
@@ -268,7 +307,8 @@ const server=http.createServer(async(req,res)=>{
             if(action==='settings'&&project.output)return asset(res,req,safePath(join(store.path(id),'web'),project.output.web+'/settings.json'));
             if(action==='ply'&&project.output)return asset(res,req,safePath(join(store.path(id),'splat'),project.output.ply),true);
         }
-        if(path==='/api/demo'&&req.method==='GET')return json(res,{available:existsSync(join(root,'workspace/source-export/scene.sog'))});
+        if(path==='/api/demo'&&req.method==='GET'){const hasSog=existsSync(join(root,'workspace/source-export/scene.sog'));return json(res,{available:true,hasSog,hasSpace:true});}
+        if(path==='/api/demo/space'&&req.method==='GET')return json(res,buildDemoSpace());
         if(path.startsWith('/demo/')){const name=path.slice(6);if(!['scene.sog','settings.json'].includes(name)){res.writeHead(404);return res.end();}return asset(res,req,join(root,'workspace/source-export',name));}
         if(path.startsWith('/panorama-lib/')){const file=path.slice(14);if(!['pannellum.js','pannellum.css'].includes(file)){res.writeHead(404);return res.end();}return asset(res,req,join(root,'vendor/panorama/node_modules/pannellum/build',file));}
         if(path.startsWith('/viewer/'))return asset(res,req,safePath(join(root,'vendor/supersplat-viewer/public'),decodeURIComponent(path.slice(8))));
